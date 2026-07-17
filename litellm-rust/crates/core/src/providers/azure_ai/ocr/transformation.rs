@@ -2,10 +2,46 @@ use std::collections::BTreeSet;
 
 use crate::error::{json_type_name, CoreError, CoreResult};
 use crate::ocr::transformation::{OcrAuthStrategy, OcrProviderConfig, OcrResponseHandling};
-use crate::ocr::types::{OcrRequestData, OcrResponseData};
+use crate::ocr::types::{
+    AzureDocumentIntelligenceExtras, AzureKeyValuePair, AzureTable, OcrRequestData, OcrResponseData,
+};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::providers::mistral::ocr::transformation::MISTRAL_OCR_CONFIG;
+
+#[derive(Debug, Deserialize)]
+struct AzureAnalyzeOperation {
+    status: String,
+    #[serde(rename = "analyzeResult")]
+    analyze_result: Option<AzureAnalyzeResult>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AzureAnalyzeResult {
+    content: Option<String>,
+    #[serde(default)]
+    pages: Vec<AzureAnalyzePage>,
+    tables: Option<Vec<AzureTable>>,
+    #[serde(rename = "keyValuePairs")]
+    key_value_pairs: Option<Vec<AzureKeyValuePair>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AzureAnalyzePage {
+    #[serde(rename = "pageNumber")]
+    page_number: Option<i64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    unit: Option<String>,
+    #[serde(default)]
+    lines: Vec<AzureAnalyzeLine>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AzureAnalyzeLine {
+    content: Option<String>,
+}
 
 const AZURE_AI_API_KEY_ENV: &str = "AZURE_AI_API_KEY";
 const AZURE_AI_API_BASE_ENV: &str = "AZURE_AI_API_BASE";
@@ -279,10 +315,10 @@ fn document_url_from_mistral_document(document: &Value) -> CoreResult<&str> {
     let field_name = match doc_type {
         "document_url" => "document_url",
         "image_url" => "image_url",
-        other => {
-            return Err(CoreError::InvalidRequest(format!(
-                "Invalid document type: {other}. Must be 'document_url' or 'image_url'"
-            )))
+        _ => {
+            return Err(CoreError::InvalidRequest(
+                "Invalid document type. Must be 'document_url' or 'image_url'".to_string(),
+            ))
         }
     };
     object
@@ -299,23 +335,18 @@ fn extract_base64_from_data_uri(data_uri: &str) -> &str {
         .unwrap_or(data_uri)
 }
 
-fn page_markdown(page: &Map<String, Value>) -> String {
-    page.get("lines")
-        .and_then(Value::as_array)
-        .map(|lines| {
-            lines
-                .iter()
-                .filter_map(|line| line.get("content").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
+fn page_markdown(page: &AzureAnalyzePage) -> String {
+    page.lines
+        .iter()
+        .filter_map(|line| line.content.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn page_dimensions(page: &Map<String, Value>) -> Value {
-    let width = page.get("width").and_then(Value::as_f64).unwrap_or(8.5);
-    let height = page.get("height").and_then(Value::as_f64).unwrap_or(11.0);
-    let unit = page.get("unit").and_then(Value::as_str).unwrap_or("inch");
+fn page_dimensions(page: &AzureAnalyzePage) -> Value {
+    let width = page.width.unwrap_or(8.5);
+    let height = page.height.unwrap_or(11.0);
+    let unit = page.unit.as_deref().unwrap_or("inch");
     let (width, height) = if unit == "inch" {
         (
             (width * AZURE_DOCUMENT_INTELLIGENCE_DEFAULT_DPI as f64) as i64,
@@ -329,34 +360,6 @@ fn page_dimensions(page: &Map<String, Value>) -> Value {
         "height": height,
         "dpi": AZURE_DOCUMENT_INTELLIGENCE_DEFAULT_DPI,
     })
-}
-
-fn optional_string_field(
-    analyze_result: Option<&Value>,
-    field: &'static str,
-) -> CoreResult<Option<String>> {
-    match analyze_result.and_then(|result| result.get(field)) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(other) => Err(CoreError::InvalidType {
-            expected: "string",
-            actual: json_type_name(other),
-        }),
-    }
-}
-
-fn optional_array_field(
-    analyze_result: Option<&Value>,
-    field: &'static str,
-) -> CoreResult<Option<Vec<Value>>> {
-    match analyze_result.and_then(|result| result.get(field)) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(values)) => Ok(Some(values.clone())),
-        Some(other) => Err(CoreError::InvalidType {
-            expected: "array",
-            actual: json_type_name(other),
-        }),
-    }
 }
 
 impl OcrProviderConfig for AzureAiOcrConfig {
@@ -439,34 +442,24 @@ impl OcrProviderConfig for AzureDocumentIntelligenceOcrConfig {
         model: &str,
         response_json: Value,
     ) -> CoreResult<OcrResponseData> {
-        let response = response_json
-            .as_object()
-            .ok_or_else(|| CoreError::InvalidType {
-                expected: "object",
-                actual: json_type_name(&response_json),
+        let operation: AzureAnalyzeOperation =
+            serde_json::from_value(response_json).map_err(|_| {
+                CoreError::InvalidResponse(
+                    "Azure Document Intelligence returned a malformed response".to_string(),
+                )
             })?;
-        let status = response
-            .get("status")
-            .and_then(Value::as_str)
-            .ok_or(CoreError::MissingField("status"))?;
-        if status != "succeeded" {
+        if operation.status != "succeeded" {
             return Err(CoreError::InvalidResponse(
                 "Azure Document Intelligence analysis did not succeed".to_string(),
             ));
         }
 
-        let analyze_result = response.get("analyzeResult");
-        let azure_pages = analyze_result
-            .and_then(|result| result.get("pages"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        let pages = azure_pages
+        let analyze_result = operation.analyze_result.unwrap_or_default();
+        let pages = analyze_result
+            .pages
             .iter()
-            .filter_map(Value::as_object)
             .map(|page| {
-                let page_number = page.get("pageNumber").and_then(Value::as_i64).unwrap_or(1);
+                let page_number = page.page_number.unwrap_or(1);
                 json!({
                     "index": page_number - 1,
                     "markdown": page_markdown(page),
@@ -484,9 +477,11 @@ impl OcrProviderConfig for AzureDocumentIntelligenceOcrConfig {
             model: model.to_string(),
             document_annotation: None,
             object: "ocr".to_string(),
-            content: optional_string_field(analyze_result, "content")?,
-            tables: optional_array_field(analyze_result, "tables")?,
-            key_value_pairs: optional_array_field(analyze_result, "keyValuePairs")?,
+            azure_document_intelligence: Some(AzureDocumentIntelligenceExtras {
+                content: analyze_result.content,
+                tables: analyze_result.tables,
+                key_value_pairs: analyze_result.key_value_pairs,
+            }),
         })
     }
 
@@ -703,22 +698,103 @@ mod tests {
             )
             .expect("response transforms");
 
-        assert_eq!(response.content, Some("full document text".to_string()));
+        let extras = response
+            .azure_document_intelligence
+            .clone()
+            .expect("azure extras present");
+        assert_eq!(extras.content, Some("full document text".to_string()));
+        let tables = extras.tables.expect("tables present");
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].row_count, 2);
+        assert_eq!(tables[0].column_count, 3);
+        let pairs = extras.key_value_pairs.expect("key value pairs present");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].key.content, "Name");
         assert_eq!(
-            response.tables,
-            Some(vec![json!({"rowCount": 2, "columnCount": 3})])
-        );
-        assert_eq!(
-            response.key_value_pairs,
-            Some(vec![
-                json!({"key": {"content": "Name"}, "value": {"content": "Ada"}})
-            ])
+            pairs[0].value.as_ref().map(|value| value.content.as_str()),
+            Some("Ada")
         );
 
         let serialized = response.into_json();
         assert_eq!(serialized["content"], "full document text");
         assert_eq!(serialized["tables"][0]["rowCount"], 2);
+        assert_eq!(serialized["tables"][0]["columnCount"], 3);
+        assert_eq!(serialized["keyValuePairs"][0]["key"]["content"], "Name");
         assert_eq!(serialized["keyValuePairs"][0]["value"]["content"], "Ada");
+    }
+
+    #[test]
+    fn document_intelligence_response_preserves_unmodeled_table_and_kvp_fields() {
+        let response = AZURE_DOCUMENT_INTELLIGENCE_OCR_CONFIG
+            .transform_ocr_response(
+                "prebuilt-layout",
+                json!({
+                    "status": "succeeded",
+                    "analyzeResult": {
+                        "pages": [],
+                        "tables": [{
+                            "rowCount": 2,
+                            "columnCount": 3,
+                            "cells": [{"rowIndex": 0, "content": "H"}],
+                            "spans": [{"offset": 0, "length": 4}]
+                        }],
+                        "keyValuePairs": [{
+                            "key": {"content": "Name", "boundingRegions": [{"pageNumber": 1}]},
+                            "value": {"content": "Ada"},
+                            "confidence": 0.9
+                        }]
+                    }
+                }),
+            )
+            .expect("response transforms");
+
+        let serialized = response.into_json();
+        assert_eq!(serialized["tables"][0]["cells"][0]["content"], "H");
+        assert_eq!(serialized["tables"][0]["spans"][0]["length"], 4);
+        assert_eq!(
+            serialized["keyValuePairs"][0]["key"]["boundingRegions"][0]["pageNumber"],
+            1
+        );
+        assert_eq!(serialized["keyValuePairs"][0]["confidence"], 0.9);
+    }
+
+    #[test]
+    fn document_intelligence_response_rejects_malformed_table_item_types() {
+        let scalar_table_error = AZURE_DOCUMENT_INTELLIGENCE_OCR_CONFIG
+            .transform_ocr_response(
+                "prebuilt-layout",
+                json!({
+                    "status": "succeeded",
+                    "analyzeResult": {"pages": [], "tables": [12345]}
+                }),
+            )
+            .expect_err("scalar table item rejected");
+        assert!(matches!(scalar_table_error, CoreError::InvalidResponse(_)));
+
+        let wrong_field_type_error = AZURE_DOCUMENT_INTELLIGENCE_OCR_CONFIG
+            .transform_ocr_response(
+                "prebuilt-layout",
+                json!({
+                    "status": "succeeded",
+                    "analyzeResult": {"pages": [], "tables": [{"rowCount": "two", "columnCount": 3}]}
+                }),
+            )
+            .expect_err("non-integer rowCount rejected");
+        assert!(matches!(
+            wrong_field_type_error,
+            CoreError::InvalidResponse(_)
+        ));
+
+        let kvp_error = AZURE_DOCUMENT_INTELLIGENCE_OCR_CONFIG
+            .transform_ocr_response(
+                "prebuilt-layout",
+                json!({
+                    "status": "succeeded",
+                    "analyzeResult": {"pages": [], "keyValuePairs": [{"key": {"content": 7}}]}
+                }),
+            )
+            .expect_err("non-string key content rejected");
+        assert!(matches!(kvp_error, CoreError::InvalidResponse(_)));
     }
 
     #[test]
@@ -735,9 +811,13 @@ mod tests {
             )
             .expect("response transforms");
 
-        assert_eq!(response.content, None);
-        assert_eq!(response.tables, None);
-        assert_eq!(response.key_value_pairs, None);
+        let extras = response
+            .azure_document_intelligence
+            .clone()
+            .expect("azure extras present");
+        assert_eq!(extras.content, None);
+        assert_eq!(extras.tables, None);
+        assert_eq!(extras.key_value_pairs, None);
 
         let serialized = response.into_json();
         let object = serialized.as_object().expect("object");
@@ -757,13 +837,7 @@ mod tests {
                 }),
             )
             .expect_err("non-string content rejected");
-        assert!(matches!(
-            content_error,
-            CoreError::InvalidType {
-                expected: "string",
-                ..
-            }
-        ));
+        assert!(matches!(content_error, CoreError::InvalidResponse(_)));
 
         let tables_error = AZURE_DOCUMENT_INTELLIGENCE_OCR_CONFIG
             .transform_ocr_response(
@@ -774,13 +848,40 @@ mod tests {
                 }),
             )
             .expect_err("non-array tables rejected");
-        assert!(matches!(
-            tables_error,
-            CoreError::InvalidType {
-                expected: "array",
-                ..
-            }
-        ));
+        assert!(matches!(tables_error, CoreError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn document_intelligence_malformed_response_error_omits_provider_values() {
+        let error = AZURE_DOCUMENT_INTELLIGENCE_OCR_CONFIG
+            .transform_ocr_response(
+                "prebuilt-layout",
+                json!({
+                    "status": "succeeded",
+                    "analyzeResult": {"content": "s3cr3t-provider-token", "tables": 12345}
+                }),
+            )
+            .expect_err("malformed provider response rejected");
+        let CoreError::InvalidResponse(message) = error else {
+            panic!("expected InvalidResponse");
+        };
+        assert!(!message.contains("s3cr3t-provider-token"), "{message}");
+        assert!(!message.contains("12345"), "{message}");
+    }
+
+    #[test]
+    fn document_intelligence_invalid_document_type_error_omits_caller_value() {
+        let error = AZURE_DOCUMENT_INTELLIGENCE_OCR_CONFIG
+            .transform_ocr_request(
+                "prebuilt-layout",
+                json!({"type": "secret_caller_marker_value", "document_url": "x"}),
+                Map::new(),
+            )
+            .expect_err("invalid document type rejected");
+        let CoreError::InvalidRequest(message) = error else {
+            panic!("expected InvalidRequest");
+        };
+        assert!(!message.contains("secret_caller_marker_value"), "{message}");
     }
 
     #[test]
@@ -801,5 +902,41 @@ mod tests {
             panic!("expected InvalidRequest");
         };
         assert!(!message.contains("sensitiveCallerToken"), "{message}");
+    }
+
+    #[test]
+    fn document_intelligence_malformed_pages_error_omits_caller_input() {
+        let secret_marker = "1-,c2VjcmV0LWJhc2U2NA==?token=s3cr3t";
+        let string_params =
+            serde_json::Map::from_iter([("pages".to_string(), json!(secret_marker))]);
+        let string_error = complete_document_intelligence_url(
+            Some("https://example.cognitiveservices.azure.com"),
+            "prebuilt-layout",
+            &string_params,
+            &|_| None,
+        )
+        .expect_err("malformed page string rejected");
+        let CoreError::InvalidRequest(string_message) = string_error else {
+            panic!("expected InvalidRequest");
+        };
+        assert!(!string_message.contains(secret_marker), "{string_message}");
+        assert!(!string_message.contains("s3cr3t"), "{string_message}");
+        assert!(!string_message.contains("c2VjcmV0"), "{string_message}");
+
+        let list_params =
+            serde_json::Map::from_iter([("pages".to_string(), json!([secret_marker]))]);
+        let list_error = complete_document_intelligence_url(
+            Some("https://example.cognitiveservices.azure.com"),
+            "prebuilt-layout",
+            &list_params,
+            &|_| None,
+        )
+        .expect_err("malformed page list rejected");
+        let CoreError::InvalidRequest(list_message) = list_error else {
+            panic!("expected InvalidRequest");
+        };
+        assert!(!list_message.contains(secret_marker), "{list_message}");
+        assert!(!list_message.contains("s3cr3t"), "{list_message}");
+        assert!(!list_message.contains("c2VjcmV0"), "{list_message}");
     }
 }

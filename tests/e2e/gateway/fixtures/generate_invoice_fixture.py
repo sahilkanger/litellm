@@ -1,19 +1,6 @@
-"""Regenerate the deterministic three-page invoice fixture used by the Azure
-Document Intelligence gateway E2E.
-
-The output is a minimal, self-contained PDF built from raw bytes so it depends
-on no third-party writer and produces byte-identical output on every run. Each
-page draws a visible table grid plus form text including a key-value pair
-(``Invoice Number: INV-123``) so a live layout model has real tables and
-key-value pairs to extract.
-
-Run from the repo root:
-
-    python tests/e2e/gateway/fixtures/generate_invoice_fixture.py
-"""
-
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 INVOICE_NUMBER = "INV-123"
@@ -92,7 +79,7 @@ def _build_pdf() -> bytes:
     )
 
     out = bytearray(b"%PDF-1.4\n")
-    offsets = []
+    offsets: list[int] = []
     for index, body in enumerate(objects, start=1):
         offsets.append(len(out))
         out += str(index).encode("ascii") + b" 0 obj\n" + body + b"\nendobj\n"
@@ -114,4 +101,4 @@ def _build_pdf() -> bytes:
 
 if __name__ == "__main__":
     OUTPUT.write_bytes(_build_pdf())
-    print(f"wrote {OUTPUT} ({OUTPUT.stat().st_size} bytes)")  # noqa: T201
+    sys.stdout.write(f"wrote {OUTPUT} ({OUTPUT.stat().st_size} bytes)\n")

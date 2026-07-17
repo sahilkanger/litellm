@@ -131,9 +131,7 @@ impl OcrProviderConfig for MistralOcrConfig {
             document_annotation,
             usage_info,
             object: "ocr".to_string(),
-            content: None,
-            tables: None,
-            key_value_pairs: None,
+            azure_document_intelligence: None,
         })
     }
 

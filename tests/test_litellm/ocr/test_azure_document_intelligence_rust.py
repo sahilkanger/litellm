@@ -5,6 +5,7 @@ import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
+from typing import Union
 
 import pytest
 
@@ -17,9 +18,13 @@ pytestmark = pytest.mark.skipif(
     reason="native Rust OCR bridge is not built",
 )
 
+JsonValue = Union[str, int, float, bool, None, "JsonObject", "JsonList"]
+JsonObject = dict[str, JsonValue]
+JsonList = list[JsonValue]
+
 DATA_URI_PDF = "data:application/pdf;base64,JVBERi0xLjQK"
 
-SUCCEEDED_BODY: dict[str, object] = {
+SUCCEEDED_BODY: JsonObject = {
     "status": "succeeded",
     "analyzeResult": {
         "content": "full document text",
@@ -36,7 +41,7 @@ SUCCEEDED_BODY: dict[str, object] = {
 @dataclass(frozen=True)
 class _ServerState:
     analyze_status: int
-    error_body: dict[str, object]
+    error_body: JsonObject
     analyze_queries: Queue[str]
 
 
@@ -79,7 +84,7 @@ def _make_handler(state: _ServerState) -> type[BaseHTTPRequestHandler]:
 
 class _Server:
     def __init__(
-        self, analyze_status: int = 202, error_body: dict[str, object] | None = None
+        self, analyze_status: int = 202, error_body: JsonObject | None = None
     ):
         self._state = _ServerState(analyze_status, error_body or {}, Queue())
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self._state))
@@ -92,11 +97,13 @@ class _Server:
     def __exit__(self, *exc: object) -> None:
         self._httpd.shutdown()
         self._thread.join(timeout=5)
+        self._httpd.server_close()
+        assert not self._thread.is_alive(), "fake Azure server thread did not exit"
 
     @property
     def base_url(self) -> str:
-        host, port = self._httpd.server_address
-        return f"http://{host}:{port}"
+        address = self._httpd.server_address
+        return f"http://{address[0]}:{address[1]}"
 
     def analyze_query(self) -> str:
         return self._state.analyze_queries.get(timeout=5)
@@ -104,18 +111,24 @@ class _Server:
 
 MODEL = "azure_ai/doc-intelligence/prebuilt-layout"
 DOCUMENT: dict[str, str] = {"type": "document_url", "document_url": DATA_URI_PDF}
-_UNSET = object()
 
 
-def _ocr(api_base: str, pages: object = _UNSET) -> OCRResponse:
-    extra = {} if pages is _UNSET else {"pages": pages}
-    result = litellm.ocr(
-        model=MODEL,
-        document=DOCUMENT,
-        api_key="test-key",
-        api_base=api_base,
-        **extra,
-    )
+def _ocr(api_base: str, pages: list[int] | str | None = None) -> OCRResponse:
+    if pages is None:
+        result = litellm.ocr(
+            model=MODEL,
+            document=DOCUMENT,
+            api_key="test-key",
+            api_base=api_base,
+        )
+    else:
+        result = litellm.ocr(
+            model=MODEL,
+            document=DOCUMENT,
+            api_key="test-key",
+            api_base=api_base,
+            pages=pages,
+        )
     assert isinstance(result, OCRResponse)
     return result
 

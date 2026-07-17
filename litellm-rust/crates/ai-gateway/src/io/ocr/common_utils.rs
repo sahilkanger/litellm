@@ -510,7 +510,7 @@ pub(super) async fn poll_document_intelligence(
     operation_url: &str,
     original_url: &str,
     headers: &[(String, String)],
-    deadline: Duration,
+    deadline: Instant,
 ) -> CoreResult<Value> {
     if !same_origin(operation_url, original_url) {
         return Err(CoreError::InvalidRequest(
@@ -518,9 +518,8 @@ pub(super) async fn poll_document_intelligence(
         ));
     }
 
-    let start = Instant::now();
     loop {
-        let remaining = deadline.saturating_sub(start.elapsed());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(CoreError::Timeout);
         }
@@ -550,7 +549,7 @@ pub(super) async fn poll_document_intelligence(
         if operation_status(&response_json)? == "succeeded" {
             return Ok(response_json);
         }
-        let remaining = deadline.saturating_sub(start.elapsed());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(CoreError::Timeout);
         }
@@ -649,7 +648,7 @@ mod tests {
                 "Ocp-Apim-Subscription-Key".to_string(),
                 "secret".to_string(),
             )],
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
         )
         .await
         .unwrap_err();

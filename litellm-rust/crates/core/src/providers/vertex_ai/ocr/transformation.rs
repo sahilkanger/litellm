@@ -337,9 +337,7 @@ impl OcrProviderConfig for VertexAiDeepSeekOcrConfig {
             document_annotation: object.get("document_annotation").cloned(),
             usage_info,
             object: "ocr".to_string(),
-            content: None,
-            tables: None,
-            key_value_pairs: None,
+            azure_document_intelligence: None,
         })
     }
 
